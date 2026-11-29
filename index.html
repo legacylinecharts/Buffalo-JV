@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Legacy Line Charts JV v63.4</title>
+    <title>Legacy Line Charts JV v63.9</title>
     <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <script src="https://unpkg.com/@babel/standalone@7.23.10/babel.min.js"></script>
@@ -1419,11 +1419,16 @@
           // v63.0: live-data sync infrastructure. Shared state + helper for all 5 sync useEffects.
           // syncEnabledRef flips true after the hydration useEffect finishes (success or failure),
           // so initial-render state-change-fires of the sync useEffects don't echo hydrated data
-          // back to the sheet. Each section (page1, lines, pronunciations, coachNotes, postHSInfo)
-          // has its own debounce timer so a flurry of changes in one section coalesces to one POST.
+          // back to the sheet. JV v63.9 sections (server whitelist): myTeamData, opponentData, opponentMeta,
+          // lines (carries the JV 5th line / 4th pair choice as lines.jvRows), pronunciations, coachNotes,
+          // goalieMode. Each has its own debounce timer and writes to its own sheet cell.
           const syncEnabledRef = React.useRef(false);
           const syncTimersRef  = React.useRef({});
           const liveSlug = SUBSCRIBER_MODE ? (EMBEDDED_CONFIG?.siteId || '').trim().toLowerCase() : '';
+          // v63.9: cap now applies to EVERY section (not just postHSInfo). With per-section cell storage
+          // on the Apps Script side, each section has its own 50K Sheets cell budget — so the check is
+          // uniform. If any section's payload exceeds the cap, we skip the write and keep localStorage
+          // as the only copy, so the data isn't lost; the console warning tells the coach.
           const scheduleSync = React.useCallback((section, data) => {
             if (!SUBSCRIBER_MODE || !liveSlug || !syncEnabledRef.current) return;
             const timers = syncTimersRef.current;
@@ -1432,8 +1437,8 @@
               delete timers[section];
               try {
                 const body = JSON.stringify({ team: liveSlug, patch: { [section]: data } });
-                if (body.length > LIVE_DATA_MAX_SECTION_BYTES && section === 'postHSInfo') {
-                  console.warn(`⚠️ Live sync skipped: ${section} payload is ${body.length} bytes (over ${LIVE_DATA_MAX_SECTION_BYTES} limit). Kept in localStorage only.`);
+                if (body.length > LIVE_DATA_MAX_SECTION_BYTES) {
+                  console.warn(`⚠️ Live sync skipped: ${section} payload is ${body.length} bytes (over ${LIVE_DATA_MAX_SECTION_BYTES} limit). Kept in localStorage only — this coach's device shows it, but it won't sync across devices until the payload shrinks.`);
                   return;
                 }
                 const res = await fetch(LIVE_DATA_URL, { method: 'POST', body });
@@ -1468,20 +1473,29 @@
                   return;
                 }
                 const d = json.data || {};
-                if (d.page1) {
-                  if (d.page1.myTeamData)        setMyTeamData(prev => ({ ...prev, ...d.page1.myTeamData }));
-                  if (d.page1.opponentData)      setOpponentData(prev => ({ ...prev, ...d.page1.opponentData }));
-                  if (d.page1.opponentLogo)      setOpponentLogo(d.page1.opponentLogo);
-                  if (d.page1.opponentColors)    setOpponentColors(d.page1.opponentColors);
-                  if (d.page1.oppSpecialTeamsManual) setOppSpecialTeamsManual(d.page1.oppSpecialTeamsManual);
+                // v63.9: page1 split into three top-level sections so each fits its own cell budget.
+                //   myTeamData   — my team's full state (roster, record, coach, last/next/current game)
+                //   opponentData — opponent's full state (same shape)
+                //   opponentMeta — logo + colors + manually-entered special-teams tiles
+                if (d.myTeamData)   setMyTeamData(prev => ({ ...prev, ...d.myTeamData }));
+                if (d.opponentData) setOpponentData(prev => ({ ...prev, ...d.opponentData }));
+                if (d.opponentMeta) {
+                  if (d.opponentMeta.opponentLogo !== undefined)    setOpponentLogo(d.opponentMeta.opponentLogo);
+                  if (d.opponentMeta.opponentColors)                setOpponentColors(d.opponentMeta.opponentColors);
+                  if (d.opponentMeta.oppSpecialTeamsManual)         setOppSpecialTeamsManual(d.opponentMeta.oppSpecialTeamsManual);
                 }
-                if (d.lines)                     setLines(prev => ({ ...prev, ...d.lines }));
-                if (d.pronunciations || d.postHSInfo) {
-                  setMyTeamSetup(prev => ({
-                    ...prev,
-                    ...(d.pronunciations ? { pronunciations: d.pronunciations } : {}),
-                    ...(d.postHSInfo ? { postHSInfo: d.postHSInfo } : {})
-                  }));
+                // JV v63.9: the 5th line / 4th D pair choice rides inside the lines section as lines.jvRows
+                // (the server only accepts its whitelisted section names). Pull it out; never store it in lines state.
+                if (d.lines && typeof d.lines === 'object') {
+                  const { jvRows: sheetJvRows, ...sheetLines } = d.lines;
+                  setLines(prev => ({ ...prev, ...sheetLines }));
+                  if (sheetJvRows && typeof sheetJvRows === 'object') {
+                    setJvRows({ line5: !!sheetJvRows.line5, d4: !!sheetJvRows.d4 });
+                  }
+                }
+                // JV v63.9: no Post-HS info on JV — only pronunciations hydrate into myTeamSetup.
+                if (d.pronunciations) {
+                  setMyTeamSetup(prev => ({ ...prev, pronunciations: d.pronunciations }));
                 }
                 if (d.coachNotes) {
                   setCoachNotes(prev => ({
@@ -1497,10 +1511,6 @@
                 if (d.goalieMode === 'STANDARD' || d.goalieMode === 'THREE_G_EJECT_F' || d.goalieMode === 'THREE_G_EJECT_D') {
                   setGoalieMode(d.goalieMode);
                 }
-                // JV v1.2: 5th line / 4th D pair choice
-                if (d.jvRows && typeof d.jvRows === 'object') {
-                  setJvRows({ line5: !!d.jvRows.line5, d4: !!d.jvRows.d4 });
-                }
                 console.log(`🔽 Live hydration applied for "${liveSlug}" — sections:`, Object.keys(d).filter(k => !k.startsWith('_')));
               } catch (e) {
                 console.warn('⚠️ Live hydration failed — using localStorage mirror:', e && e.message);
@@ -1515,21 +1525,31 @@
           // calls scheduleSync (which no-ops when syncEnabledRef is false, i.e. before hydration done).
           // Debounced per-section so e.g. rapid line drag-drops coalesce into one POST.
 
-          // (1) page 1 data — my team + opponent headers, logos, colors, manual special teams
+          // (1) v63.9: myTeamData — my team's full state. Was folded into page1; split out so one
+          // fat roster can't crowd out the opponent's cell.
           useEffect(() => {
-            scheduleSync('page1', {
-              myTeamData,
-              opponentData,
+            scheduleSync('myTeamData', myTeamData);
+          }, [myTeamData, scheduleSync]);
+
+          // (2) v63.9: opponentData — opponent's full state. Split out from page1 for the same reason.
+          useEffect(() => {
+            scheduleSync('opponentData', opponentData);
+          }, [opponentData, scheduleSync]);
+
+          // (3) v63.9: opponentMeta — logo, colors, manually-entered special-teams tiles.
+          useEffect(() => {
+            scheduleSync('opponentMeta', {
               opponentLogo,
               opponentColors,
               oppSpecialTeamsManual
             });
-          }, [myTeamData, opponentData, opponentLogo, opponentColors, oppSpecialTeamsManual, scheduleSync]);
+          }, [opponentLogo, opponentColors, oppSpecialTeamsManual, scheduleSync]);
 
-          // (2) lines — forward lines, D pairs, goalies (my team only; opponent lines stay local per scope)
+          // (4) lines — forward lines, D pairs, goalies. JV v63.9: also carries the 5th line / 4th pair
+          // choice as lines.jvRows (no 'jvRows' section on the server whitelist).
           useEffect(() => {
-            scheduleSync('lines', lines);
-          }, [lines, scheduleSync]);
+            scheduleSync('lines', { ...lines, jvRows });
+          }, [lines, jvRows, scheduleSync]);
 
           // (3) pronunciations — key-value map, tiny data
           useEffect(() => {
@@ -1549,24 +1569,13 @@
             });
           }, [coachNotes?.pk, coachNotes?.pp, coachNotes?.pkTitle, coachNotes?.ppTitle, coachNotes?.scoutNotes, scheduleSync]);
 
-          // (5) Post-HS logos — base64 image blobs; scheduleSync enforces the per-cell size cap and
-          // falls back to localStorage-only when a team's logos exceed it.
-          useEffect(() => {
-            if (myTeamSetup && myTeamSetup.postHSInfo && Object.keys(myTeamSetup.postHSInfo).length > 0) {
-              scheduleSync('postHSInfo', myTeamSetup.postHSInfo);
-            }
-          }, [myTeamSetup?.postHSInfo, scheduleSync]);
+          // JV v63.9: no Post-HS info on JV — its sync useEffect is removed.
 
           // (6) v63.3: goalieMode — syncs the 3-goalie layout choice so a coach's F-eject or D-eject
           // selection follows them across devices. Tiny payload (a single string).
           useEffect(() => {
             scheduleSync('goalieMode', goalieMode);
           }, [goalieMode, scheduleSync]);
-
-          // (7) JV v1.2: 5th line / 4th D pair choice
-          useEffect(() => {
-            scheduleSync('jvRows', jvRows);
-          }, [jvRows, scheduleSync]);
 
           // Compress image before storing in localStorage
           const compressImage = (file, maxWidth = 800, maxHeight = 800, quality = 0.7, fillWhiteBackground = false) => {
@@ -2025,7 +2034,7 @@
               const jvIdx = lines.findIndex(l => /^MSHSL Junior Varsity$/i.test(l));
               if (jvIdx >= 0 && jvIdx + 2 < lines.length) {
                 jvConference = lines[jvIdx + 1];
-                // JV v63.4.1: "Delano JV" -> "Delano" (the app adds JV back for display), so an opponent
+                // JV v63.9: "Delano JV" -> "Delano" (the app adds JV back for display), so an opponent
                 // whose page is named "X JV" doesn't show as "X JV Mascot JV".
                 teamName = lines[jvIdx + 2].replace(/\s+JV$/i, '').trim();
                 console.log('✅ JV breadcrumb:', teamName, '/', jvConference);
@@ -3730,7 +3739,7 @@
             const isSelected = selectedPlayer?.player.id === player.id;
             
             // Post-HS info (junior/college logos) - keyed by player id
-            const postHSInfo = (myTeamSetup.postHSInfo && myTeamSetup.postHSInfo[player.id]) || {};
+            const postHSInfo = {};   // JV v63.9: no Post-HS logos on JV cards
             const juniorLogo = postHSInfo.juniorLogo || null;
             const collegeLogo = postHSInfo.collegeLogo || null;
             const hasLogos = !!(juniorLogo || collegeLogo);
@@ -4383,12 +4392,12 @@
                 </div>
               )}
 
-              {/* Pronunciations & Post HS Info Modal */}
+              {/* Pronunciations Modal (JV v63.9: Post-HS entry removed) */}
               {showPronunciations && (
                 <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
                   <div className="bg-white rounded-lg shadow-xl w-full max-h-[90vh] overflow-y-auto" style={{ maxWidth: '780px' }}>
                     <div className="sticky top-0 bg-white border-b px-6 py-4 flex justify-between items-center">
-                      <h2 className="text-xl font-bold">My Team Pronunciations & Post HS Info</h2>
+                      <h2 className="text-xl font-bold">My Team Pronunciations</h2>
                       <button onClick={() => setShowPronunciations(false)} className="text-gray-500 hover:text-gray-700">
                         <X size={24} />
                       </button>
@@ -4396,15 +4405,13 @@
                     
                     <div className="p-6">
                       <div className="bg-purple-50 p-4 rounded">
-                        <h3 className="font-bold mb-1">Player Name Pronunciation Guide & Post-HS Commitments</h3>
-                        <p className="text-sm mb-3 text-gray-600">Only works after Legacy Roster Import. Pronunciations and logos are saved per player and will persist for future games.</p>
+                        <h3 className="font-bold mb-1">Player Name Pronunciation Guide</h3>
+                        <p className="text-sm mb-3 text-gray-600">Only works after Legacy Roster Import. Pronunciations are saved per player and will persist for future games.</p>
 
                         {/* Column headers */}
-                        <div className="grid mb-2" style={{ gridTemplateColumns: '140px 160px 1fr 1fr', gap: '8px', alignItems: 'center' }}>
+                        <div className="grid mb-2" style={{ gridTemplateColumns: '140px 1fr', gap: '8px', alignItems: 'center' }}>
                           <div className="text-xs font-bold text-gray-500">Player</div>
                           <div className="text-xs font-bold text-gray-500">Phonetic Pronunciation</div>
-                          <div className="text-xs font-bold text-gray-500 text-center">Junior Team Logo</div>
-                          <div className="text-xs font-bold text-gray-500 text-center">College Team Logo</div>
                         </div>
 
                         <div className="space-y-2 max-h-[55vh] overflow-y-auto pr-1">
@@ -4500,7 +4507,7 @@
                             );
 
                             return (
-                              <div key={player.id} className="grid items-center py-1 border-b border-purple-100" style={{ gridTemplateColumns: '140px 160px 1fr 1fr', gap: '8px' }}>
+                              <div key={player.id} className="grid items-center py-1 border-b border-purple-100" style={{ gridTemplateColumns: '140px 1fr', gap: '8px' }}>
                                 {/* Player label */}
                                 <span className="text-sm font-semibold whitespace-nowrap">#{player.number} {player.lastName}:</span>
 
@@ -4520,17 +4527,11 @@
                                   placeholder='"HOLL-a-nehn"'
                                   className="border rounded px-2 py-1 text-sm w-full"
                                 />
-
-                                {/* Junior logo */}
-                                <LogoCell field="juniorLogo" label="Junior Team" value={pInfo.juniorLogo || null} />
-
-                                {/* College logo */}
-                                <LogoCell field="collegeLogo" label="College" value={pInfo.collegeLogo || null} />
                               </div>
                             );
                           })}
                         </div>
-                        <p className="text-xs text-gray-500 mt-3">💡 Pronunciations saved by last name · Logos saved by player ID · Both persist across future rosters · White or transparent logo backgrounds work best</p>
+                        <p className="text-xs text-gray-500 mt-3">💡 Pronunciations saved by last name and persist across future rosters</p>
                       </div>
                     </div>
                     
@@ -4570,7 +4571,7 @@
                           <strong>🔒 Baked into subscriber site:</strong> Team name, logo, colors, arena, career stats, <span className="text-purple-700 font-semibold">+ MSHSL &amp; ND/SD/WI/ONT Teams Database ({Object.keys(MSHSL_TEAMS).length} teams)</span>.
                         </p>
                         <p className="text-sm text-gray-600">
-                          <strong>✏️ Editable by subscriber coach:</strong> Pronunciations &amp; Post-HS info (saved to their local storage).
+                          <strong>✏️ Editable by subscriber coach:</strong> Pronunciations (saved to their local storage and the Google Sheet).
                         </p>
                       </div>
                       
@@ -5184,7 +5185,7 @@
                       <Settings size={16} />
                       <div className="flex flex-col items-start" style={{ fontSize: '10px' }}>
                         <span>My Team</span>
-                        <span>Pronunciations & Post HS Info</span>
+                        <span>Pronunciations</span>
                       </div>
                     </button>
                     {!SUBSCRIBER_MODE && (
